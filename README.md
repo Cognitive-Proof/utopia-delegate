@@ -82,3 +82,7 @@ Revoking stops new signatures. Files signed before stay valid.
 - **Public:** anyone with a signed file sees the person's name and the permission. The service can't be asked for all of
   a person's permissions, except by that person.
 - **The agent's name** is what the person was told. Nobody checks it.
+
+## Licence
+
+Apache-2.0: see [LICENSE](LICENSE).
