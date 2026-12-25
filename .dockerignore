@@ -1,0 +1,9 @@
+.git
+**/node_modules
+web/dist
+.env
+.secrets
+# The example agent, and the fake Utopia ID, are never in the image
+agent
+test
+scripts

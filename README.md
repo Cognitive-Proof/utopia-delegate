@@ -73,6 +73,24 @@ file passes without them being looked at. So the Verifier must also:
 
 Revoking stops new signatures. Files signed before stay valid.
 
+The [Utopia Verifier](https://github.com/Cognitive-Proof/utopia-verifier) does both.
+
+## Deploy it
+
+`docker build -t utopia-delegate .` makes the image. It listens on 8080, answers `GET /health`, and keeps everything in
+MongoDB, or Firestore's MongoDB compatibility. In production:
+
+| | |
+| --- | --- |
+| `PUBLIC_URL` | its origin, https. The DID is `did:web:` and this host, so it can't move |
+| `MONGODB_URI` | the database |
+| `SIGNING_KEY_FILE` | an Ed25519 key (PKCS#8 PEM), mounted as a secret. **Never replace or lose it**: validators read only the current key, so every file signed before would stop verifying |
+| `UTOPIA_ID_URL`, `UTOPIA_ID_CLIENT_ID`, `UTOPIA_ID_CLIENT_SECRET` | Utopia ID, where the redirect URI `PUBLIC_URL/callback` is registered |
+| `TIME_STAMP_URL` | an RFC 3161 time-stamping authority |
+
+`deploy/phase4/deploy.sh delegate` in [utopia-world](https://github.com/Cognitive-Proof/utopia-world) puts it on Cloud
+Run, after `deploy/phase4/deploy.sh id`.
+
 ## What it trusts and keeps
 
 - **Utopia ID** checks the Citizen Card, every time, and tells this service the name on it and an identifier made for
