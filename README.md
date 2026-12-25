@@ -1,0 +1,84 @@
+# Utopia Delegation Service
+
+Lets a person allow an agent to sign C2PA files for them. It is phase 6 of the
+[Utopia plan](https://github.com/Cognitive-Proof/utopia-world/blob/main/PLAN.md). Utopia is a fictional country: this
+is for testing.
+
+It has two jobs:
+
+- **The delegation page.** Alice says which agent, in which role, for how long, and shows her Citizen Card. Her browser
+  makes a key in memory, signs the permission (a [ZCAP](https://w3id.org/zcap/)) with it, and drops it. One key for each
+  permission; it is never stored or sent.
+- **The identity aggregator.** It keeps the link between that key and Alice. When the agent signs a file, it asks here
+  for an identity claims aggregation (ICA) credential, which says that Alice signed, through this agent, and holds the
+  proof: her permission, and the agent's use of it for that one file.
+
+## Run it
+
+Needs Node 24, Docker, and (for the agent) Rust.
+
+```bash
+npm install
+npm run setup      # .env, and a signing key
+npm run db         # MongoDB on 127.0.0.1:27110
+npm run fake-id    # in another terminal: a stand-in for Utopia ID, where anyone can be anyone
+npm run dev        # http://localhost:4110
+```
+
+Then an agent can sign. It needs a C2PA claim-signing certificate (ES256) of its own, as any C2PA software does;
+`scripts/test-pki.sh <folder>` makes one for tests.
+
+```bash
+npm run build:agent
+agent/target/debug/utopia-agent key agent.key      # prints the agent's ID, for the page
+agent/target/debug/utopia-agent sign in.png out.png --key agent.key --permission <the link from the page> \
+  --service http://localhost:4110 --cert claim.pem --cert-key claim.key
+agent/target/debug/utopia-agent check out.png --trust did:web:delegate.utopia-world.dev --service http://localhost:4110
+```
+
+## Tests
+
+`npm test`. They need the database, and OpenSSL 3 (not macOS's LibreSSL) as a time-stamping authority. Those with real
+files need the agent built, and are skipped without it; those of the page need `npx playwright install chromium`.
+
+| File | What |
+| --- | --- |
+| `test/zcap.test.ts` | the rules for permissions, and the CAWG proposal's own signed examples |
+| `test/service.test.ts` | the service over HTTP |
+| `test/file.test.ts` | the agent signs real files, and `c2pa-rs` checks them |
+| `test/page.test.ts` | the page in Chromium |
+| `test/real-id.test.ts` | signing in with the real Utopia ID code; only with `UTOPIA_ID_DIR=../utopia-id` |
+
+## For an agent
+
+| | |
+| --- | --- |
+| `/?agent=did:key:…&name=…&type=cawg.ai_agent&role=cawg.editor` | the page, filled in: send people here |
+| `GET /delegations/{uuid}` | the permission |
+| `POST /api/credentials` `{"invocation": …}` | the `signature` of the `cawg.identity` assertion (a COSE_Sign1), or `{"error": "cawg.delegation.…"}` |
+| `GET /status/1` | the Bitstring Status List: what has been revoked |
+| `GET /.well-known/did.json` | the service's DID document |
+
+The invocation must be made at the moment of signing: it is refused after two minutes.
+
+## For a validator
+
+`c2pa-rs` checks the credential, its time stamp, and that its issuer is trusted. It doesn't know about delegations: a
+file passes without them being looked at. So the Verifier must also:
+
+1. take `evidence[0].invocation` and run `checkEvidence` ([src/zcap/profile.ts](src/zcap/profile.ts)) with the signer
+   payload, the credential's subject and the time in the stamp. In c2pa-rs's report the payload is `c2paAsset`, with
+   hashes as lists of numbers: turn them into base64 first;
+2. show both names: "Alice Example, through Example Editing Agent (AI agent)".
+
+Revoking stops new signatures. Files signed before stay valid.
+
+## What it trusts and keeps
+
+- **Utopia ID** checks the Citizen Card, every time, and tells this service the name on it and an identifier made for
+  this service alone. The service never sees the card. It does have to trust Utopia ID.
+- **Kept:** each permission, with that identifier and name, until 30 days after it ends. Then the link between the key
+  and the person is deleted. Files keep what they say.
+- **Public:** anyone with a signed file sees the person's name and the permission. The service can't be asked for all of
+  a person's permissions, except by that person.
+- **The agent's name** is what the person was told. Nobody checks it.

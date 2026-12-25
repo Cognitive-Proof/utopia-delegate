@@ -1,0 +1,23 @@
+[package]
+name = "utopia-agent"
+description = "An example agent: signs C2PA files for a person, with a permission from the Utopia Delegation Service"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+bs58 = "0.5"
+c2pa = { version = "0.92.10", features = ["file_io"] }
+c2pa_raw_crypto = "0.3.0" # the version c2pa uses
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+http = "1"
+rand_core = { version = "0.6", features = ["getrandom"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_json_canonicalizer = "0.3"
+sha2 = "0.10"
+time = { version = "0.3", features = ["formatting"] }
+ureq = { version = "3", features = ["json"] }
+uuid = { version = "1", features = ["v4"] }
