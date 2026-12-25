@@ -231,6 +231,13 @@ test('bad drafts and other sites are turned away', async () => {
   assert.match(page.headers.get('content-security-policy')!, /frame-ancestors 'none'/)
 })
 
+test('other pages may read what is public, and nothing else', async () => {
+  const given = await new Visitor(world).give('alice', agent.did)
+  const allowed = async (path: string) => (await fetch(new URL(path, world.url), { headers: { origin: 'https://verify.example' } })).headers.get('access-control-allow-origin')
+  for (const path of ['/.well-known/did.json', '/status/1', given.url]) assert.equal(await allowed(path), '*', path)
+  for (const path of ['/', '/api/visit', '/api/permissions']) assert.equal(await allowed(path), null, path)
+})
+
 test('the status list is signed by the service', async () => {
   const list = (await (await fetch(`${world.url}/status/1`)).json()) as any
   const didDocument = world.config.key.didDocument as any

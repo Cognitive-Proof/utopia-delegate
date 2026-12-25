@@ -56,20 +56,21 @@ async function startTsa(dir: string) {
 
 export type World = Awaited<ReturnType<typeof startWorld>>
 /** `realId`: another Utopia ID to sign in with, instead of the stand-in. */
-export async function startWorld(ports: { service: number; id: number }, realId?: { issuer: string; clientSecret: string }) {
+export async function startWorld(ports: { service: number; id: number }, realId?: { issuer: string; clientSecret: string }, serviceDid?: (jwk: object) => string) {
   const dir = mkdtempSync(path.join(tmpdir(), 'utopia-delegate-test-'))
   execFileSync(path.resolve('scripts/test-pki.sh'), [dir], { stdio: 'pipe', env: { ...process.env, OPENSSL } })
   const secret = randomUUID() + randomUUID()
   const id = await startFakeId({ port: ports.id, clientId: 'utopia-delegate', clientSecret: secret })
   const tsa = await startTsa(dir)
   const keyFile = path.join(dir, 'service.pem')
-  writeFileSync(keyFile, generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }))
+  const serviceKey = generateKeyPairSync('ed25519')
+  writeFileSync(keyFile, serviceKey.privateKey.export({ type: 'pkcs8', format: 'pem' }))
   const url = `http://localhost:${ports.service}`
   const dbName = `utopia_delegate_test_${ports.service}`
   const config = await loadConfig({
     NODE_ENV: 'test',
     PUBLIC_URL: url,
-    SERVICE_DID: DID,
+    SERVICE_DID: serviceDid?.(serviceKey.publicKey.export({ format: 'jwk' })) ?? DID,
     MONGODB_URI: `${MONGO}/${dbName}`,
     SIGNING_KEY_FILE: keyFile,
     UTOPIA_ID_URL: realId?.issuer ?? id.issuer,

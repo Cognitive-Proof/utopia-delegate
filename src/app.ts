@@ -64,6 +64,12 @@ export async function createApp({ config, db }: { config: Config; db: Db }) {
 
   // ---- What anybody may read ----
 
+  // From any page: validators in a browser need the service's key
+  app.use(['/.well-known/did.json', '/status', '/delegations'], (_req, res, next) => {
+    res.set('Access-Control-Allow-Origin', '*')
+    next()
+  })
+
   app.get('/.well-known/did.json', (_req, res) => void res.type('application/did+json').send(JSON.stringify(key.didDocument)))
   app.get('/status/1', async (_req, res) => void res.set('Cache-Control', 'no-cache').json(await store.statusList()))
   // A permission is no secret: it goes in every file signed with it, and is useless without the agent's key
