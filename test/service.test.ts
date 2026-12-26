@@ -238,6 +238,12 @@ test('other pages may read what is public, and nothing else', async () => {
   for (const path of ['/', '/api/visit', '/api/permissions']) assert.equal(await allowed(path), null, path)
 })
 
+test('opening the page wakes Utopia ID, but not every time', async () => {
+  for (let i = 0; i < 3; i++) await fetch(world.url)
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  assert.equal(world.id.woken, 1)
+})
+
 test('the status list is signed by the service', async () => {
   const list = (await (await fetch(`${world.url}/status/1`)).json()) as any
   const didDocument = world.config.key.didDocument as any

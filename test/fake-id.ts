@@ -19,7 +19,7 @@ export async function startFakeId({ port, clientId, clientSecret }: { port: numb
   const { privateKey, publicKey } = await generateKeyPair('ES256')
   const codes = new Map<string, { citizen: Citizen; nonce: string; challenge: string; redirectUri: string }>()
   const tokens = new Map<string, Citizen>()
-  const fake = { issuer, next: undefined as string | undefined, server: undefined as unknown as Server, wrongNonce: false }
+  const fake = { issuer, next: undefined as string | undefined, server: undefined as unknown as Server, wrongNonce: false, woken: 0 }
   const app = express()
   app.get('/.well-known/openid-configuration', (_req, res) => {
     res.json({
@@ -34,6 +34,10 @@ export async function startFakeId({ port, clientId, clientSecret }: { port: numb
       token_endpoint_auth_methods_supported: ['client_secret_post'],
       code_challenge_methods_supported: ['S256'],
     })
+  })
+  app.get('/health', (_req, res) => {
+    fake.woken++
+    res.send('ok')
   })
   app.get('/jwks', async (_req, res) => void res.json({ keys: [{ ...(await exportJWK(publicKey)), kid: '1', alg: 'ES256', use: 'sig' }] }))
   app.get('/authorize', (req, res) => {

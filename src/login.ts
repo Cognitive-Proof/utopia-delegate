@@ -9,15 +9,24 @@ export type Login = { state: string; nonce: string; verifier: string }
 export function createLogin({ utopiaId, publicUrl }: Pick<Config, 'utopiaId' | 'publicUrl'>) {
   const redirectUri = `${publicUrl}/callback`
   let found: Promise<client.Configuration> | undefined
+  let woken = 0
   const configuration = () => {
     found ??= client.discovery(new URL(utopiaId.issuer), utopiaId.clientId, undefined, client.ClientSecretPost(utopiaId.clientSecret), {
       // loadConfig allows http only on localhost, outside production
+      // Utopia ID stops when nobody uses it, and has taken 48 seconds to start again
+      timeout: 90,
       execute: utopiaId.issuer.startsWith('http:') ? [client.allowInsecureRequests] : [],
     })
     found.catch(() => (found = undefined))
     return found
   }
   return {
+    /** Somebody opened the page: have Utopia ID start now, not when they have filled it in. Once a minute is enough. */
+    wake() {
+      if (Date.now() - woken < 60_000) return
+      woken = Date.now()
+      fetch(`${utopiaId.issuer}/health`, { signal: AbortSignal.timeout(90_000) }).then((answer) => answer.body?.cancel(), () => undefined)
+    },
     async begin(): Promise<{ login: Login; location: string }> {
       const login = { state: client.randomState(), nonce: client.randomNonce(), verifier: client.randomPKCECodeVerifier() }
       const location = client.buildAuthorizationUrl(await configuration(), {

@@ -243,6 +243,10 @@ export async function createApp({ config, db }: { config: Config; db: Db }) {
 
   const file = (name: string) => fileURLToPath(new URL(`../web/${name}`, import.meta.url))
   const send = (name: string) => (_req: Request, res: Response) => void res.set('Cache-Control', 'no-cache').sendFile(file(name))
+  app.get('/', (_req, _res, next) => {
+    login.wake()
+    next()
+  })
   app.get(['/', '/approve', '/permissions'], send('index.html'))
   app.get('/main.js', send('dist/main.js'))
   app.get('/style.css', send('style.css'))
