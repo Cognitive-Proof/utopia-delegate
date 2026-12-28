@@ -6,11 +6,13 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import type { Db } from 'mongodb'
 
 import { bindingMessage } from './binding'
+import { cardChecker } from './cards'
 import type { Config } from './config'
 import { icaCredential, signIca } from './ica'
 import { createLogin } from './login'
 import { createStore, type Draft, type Stored, type Visit } from './store'
 import { timeStamper } from './time-stamp'
+import { createWallets } from './wallet'
 import { DELEGATE_TYPES, DelegationError, ICA, isPlainName, isUrnUuid, MAX_DAYS, readDelegation, readInvocation, ROLES } from './zcap/profile'
 import { fromBase58, isDidKey, publicKeyOf, sameJson, verifyBytes } from './zcap/proof'
 
@@ -38,10 +40,11 @@ function readDraft(value: unknown): Draft {
 }
 
 export async function createApp({ config, db }: { config: Config; db: Db }) {
-  const { key, publicUrl } = config
-  const store = createStore(db, publicUrl, key)
+  const { key, statusKey, publicUrl } = config
+  const store = createStore(db, publicUrl, statusKey)
   await store.prepare()
   const login = createLogin(config)
+  const wallets = createWallets({ config, store, checkCard: cardChecker(config) })
   const timeStamp = timeStamper(config.timeStampUrl)
 
   const app = express()
@@ -71,6 +74,7 @@ export async function createApp({ config, db }: { config: Config; db: Db }) {
   })
 
   app.get('/.well-known/did.json', (_req, res) => void res.type('application/did+json').send(JSON.stringify(key.didDocument)))
+  app.get('/status/did.json', (_req, res) => void res.type('application/did+json').send(JSON.stringify(statusKey.didDocument)))
   app.get('/status/1', async (_req, res) => void res.set('Cache-Control', 'no-cache').json(await store.statusList()))
   // A permission is no secret: it goes in every file signed with it, and is useless without the agent's key
   app.get('/delegations/:uuid', async (req, res) => {
@@ -96,7 +100,8 @@ export async function createApp({ config, db }: { config: Config; db: Db }) {
       if (permission.revokedAt || (await store.isRevoked(permission.statusIndex))) throw new DelegationError('revoked', 'the permission was revoked')
     }
     await checkStatus()
-    const credential = icaCredential({ issuer: key.did, person: { name: permission.personName, verifiedAt: permission.verifiedAt.getTime() }, use, invocation, now })
+    if (permission.exchange) await wallets.checkEvidence(permission)
+    const credential = icaCredential({ issuer: key.did, service: publicUrl, person: { ...(permission.personName === undefined ? {} : { name: permission.personName }), verifiedAt: permission.verifiedAt.getTime() }, use, invocation, now })
     const signature = await signIca(credential, key, timeStamp).catch((error) => {
       if (error instanceof DelegationError) throw error
       console.error('time stamp:', error.message)
@@ -105,6 +110,7 @@ export async function createApp({ config, db }: { config: Config; db: Db }) {
     // It may have been revoked while the time stamp was made
     await checkStatus()
     res.type('application/cose').send(Buffer.from(signature))
+    if (permission.exchange) await wallets.issued(permission, use).catch((error) => console.error('notice:', error.message))
   })
 
   // ---- The page's API ----
@@ -147,6 +153,16 @@ export async function createApp({ config, db }: { config: Config; db: Db }) {
     res.json({ location: begun.location })
   })
 
+  // The same, but signed in a wallet. Who asks doesn't matter: the wallet shows its owner what is asked, and signs it
+  app.post('/api/wallet', async (req, res) => void res.json(await wallets.invite(readDraft(req.body?.draft))))
+  app.get('/api/wallet/:id', async (req, res) => {
+    const exchange = await store.findExchange({ _id: req.params.id })
+    if (!exchange) throw new Refused(404, 'not_found', 'There is no such request.')
+    const permission = await store.grantIn(exchange._id)
+    const over = !permission && ['waiting', 'asked'].includes(exchange.state) && exchange.expiresAt.getTime() <= Date.now()
+    res.json({ state: permission ? 'granted' : over ? 'expired' : exchange.state, ...(permission ? { permission: viewStored(permission), linked: Boolean(await store.ownerOf(permission)) } : {}) })
+  })
+
   app.get('/callback', async (req, res) => {
     res.set('Cache-Control', 'no-store')
     const cookie = cookieOf(req)
@@ -161,7 +177,10 @@ export async function createApp({ config, db }: { config: Config; db: Db }) {
       return res.redirect(`/?problem=${cancelled ? 'cancelled' : 'sign_in'}`)
     }
     const { purpose, draft } = visit
-    const ready = { purpose, step: 'ready', person: { ...person, at: Date.now() } } as const
+    const { sub, name, cardKey } = person
+    // Any sign-in does it: permissions given with this card in a wallet are now this person's
+    if (cardKey && !(await store.linkHolder(cardKey, sub))) console.warn('a card’s key was not linked: it is somebody else’s, or was made for one permission')
+    const ready = { purpose, step: 'ready', person: { sub, name, at: Date.now() } } as const
     await startVisit(res, purpose === 'manage' ? ready : { ...ready, draft: draft!, challenge: randomBytes(32).toString('base64url'), status: await store.newStatus() })
     res.redirect(purpose === 'manage' ? '/permissions' : '/approve')
   })
@@ -191,6 +210,8 @@ export async function createApp({ config, db }: { config: Config; db: Db }) {
     } catch {}
     if (!bound) throw new Refused(400, 'not_bound', 'The key wasn’t proven to be yours.')
 
+    // Anything made to sign one permission is never seen again, and the agent isn't such a key
+    if (!(await store.noteKey(agent)) || !(await store.claimKey(principal, permission.id))) throw new Refused(409, 'used', 'That key was used before. Start again.')
     if (!(await store.finishVisit(visit._id))) throw new Refused(409, 'used', 'This permission was already given.')
     const { person } = visit
     const added = await store.addPermission({
@@ -209,13 +230,13 @@ export async function createApp({ config, db }: { config: Config; db: Db }) {
     res.status(201).json(view({ ...permission, delegation }))
   })
 
-  const view = (permission: { id: string; name: string; type: string; roles: string[]; agent: string; created: number; expires: number; delegation: unknown }, revokedAt?: Date) => {
-    const { id, name, type, roles, agent, created, expires, delegation } = permission
+  const view = (permission: { id: string; name: string; type: string; roles: string[]; agent: string; created: number; expires: number; delegation: unknown; attribution?: Stored['attribution'] }, revokedAt?: Date) => {
+    const { id, name, type, roles, agent, created, expires, delegation, attribution } = permission
     const state = revokedAt ? 'revoked' : expires <= Date.now() ? 'ended' : 'active'
-    return { id, name, type, role: roles[0], agent, created, expires, state, revokedAt: revokedAt?.getTime(), url: `${publicUrl}/delegations/${id.slice('urn:uuid:'.length)}`, delegation }
+    return { id, name, type, role: roles[0], agent, created, expires, state, revokedAt: revokedAt?.getTime(), url: `${publicUrl}/delegations/${id.slice('urn:uuid:'.length)}`, delegation, attribution }
   }
-  const viewStored = ({ _id, draft, createdAt, expiresAt, delegation, revokedAt }: Stored) =>
-    view({ id: _id, name: draft.name, type: draft.type, roles: [draft.role], agent: draft.agent, created: createdAt.getTime(), expires: expiresAt.getTime(), delegation }, revokedAt)
+  const viewStored = ({ _id, draft, createdAt, expiresAt, delegation, attribution, revokedAt }: Stored) =>
+    view({ id: _id, name: draft.name, type: draft.type, roles: [draft.role], agent: draft.agent, created: createdAt.getTime(), expires: expiresAt.getTime(), delegation, attribution }, revokedAt)
 
   app.get('/api/permissions', async (req, res) => {
     const { person } = await signedIn(req, 'manage')
@@ -226,7 +247,9 @@ export async function createApp({ config, db }: { config: Config; db: Db }) {
     const { person } = await signedIn(req, 'manage')
     const id = req.body?.id
     // The same answer for somebody else's as for none
-    if (!isUrnUuid(id) || !(await store.revoke(id, person.sub))) throw new Refused(404, 'not_found', 'You have no such permission.')
+    const revoked = isUrnUuid(id) ? await store.revoke(id, person.sub) : undefined
+    if (!revoked) throw new Refused(404, 'not_found', 'You have no such permission.')
+    if (revoked.now && revoked.permission.exchange) await wallets.revoked(revoked.permission).catch((error) => console.error('telling the wallet:', error.message))
     res.json(viewStored((await store.findPermission(id))!))
   })
 
@@ -247,7 +270,7 @@ export async function createApp({ config, db }: { config: Config; db: Db }) {
     login.wake()
     next()
   })
-  app.get(['/', '/approve', '/permissions'], send('index.html'))
+  app.get(['/', '/approve', '/permissions', '/wallet', '/link'], send('index.html'))
   app.get('/main.js', send('dist/main.js'))
   app.get('/style.css', send('style.css'))
 
@@ -255,10 +278,10 @@ export async function createApp({ config, db }: { config: Config; db: Db }) {
   app.use((error: Error & { status?: number }, _req: Request, res: Response, _next: NextFunction) => {
     if (res.headersSent) return
     if (error instanceof Refused) return void res.status(error.status).json({ error: error.code, message: error.message })
-    if (error instanceof DelegationError) return void res.status(error.code.endsWith('time_stamp_missing') ? 503 : 403).json({ error: error.code, message: error.message })
+    if (error instanceof DelegationError) return void res.status(/time_stamp_missing|status_missing/.test(error.code) ? 503 : 403).json({ error: error.code, message: error.message })
     if (error.status && error.status >= 400 && error.status < 500) return void res.status(error.status).json({ error: 'bad_request', message: 'The request can’t be read.' })
     console.error('request failed:', error)
     res.status(500).json({ error: 'server_error', message: 'Something went wrong here. Try again.' })
   })
-  return { app, store }
+  return { app, store, wallets }
 }

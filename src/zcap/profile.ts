@@ -1,12 +1,15 @@
 // The delegation profile: sections 5 and 8 of the CAWG proposal "Delegated signing for CAWG identity assertions using
-// ZCAP" (cawg-certificate-policy, proposals/zcap-delegated-signing.md), a draft. What it doesn't list is refused.
+// ZCAP" (cawg-certificate-policy, proposals/zcap-delegated-signing.md), a draft, as changed by revision 3 of the CAWG ZCAP
+// Delegation Profile (did-com-o-tron, docs/protocols/cawg-zcap-delegation-1.0.md): a context of exactly four entries, and
+// a status entry that says who signs its list. What they don't list is refused.
 import { addProof, isDidKey, type Json, methodOf, type Proof, proofHolds, publicKeyOf, sameJson, type Signer } from './proof'
 
 export const CONTEXT = [
   'https://w3id.org/zcap/v1',
   'https://w3id.org/security/data-integrity/v2',
-  // A placeholder in the proposal: nothing is published there yet
+  // Placeholders: nothing is published there yet
   'https://cawg.io/identity/1.5/delegation/context/',
+  'https://cawg.io/delegation/status/v3',
 ]
 export const ICA = 'cawg.identity_claims_aggregation'
 
@@ -17,7 +20,8 @@ export type DelegateType = (typeof DELEGATE_TYPES)[number]
 export const MAX_DAYS: Record<DelegateType, number> = { 'cawg.ai_agent': 7, 'cawg.human': 90, 'cawg.organization': 90 }
 const DAY_MS = 86_400_000
 
-export type Status = { statusListIndex: string; statusListCredential: string }
+/** `statusListIssuer` is the did:web that signs the list, and does nothing else. */
+export type Status = { statusListCredential: string; statusListIssuer: string; statusListIndex: string }
 export type Delegation = {
   '@context': string[]
   id: string
@@ -84,7 +88,7 @@ export const isPlainName = (value: unknown): value is string =>
   typeof value === 'string' && value.length > 0 && value.length <= 80 && value.trim() === value && !/[\p{C}\p{Zl}\p{Zp}]/u.test(value)
 
 function checkContext(value: unknown, what: string) {
-  if (!Array.isArray(value) || value[0] !== CONTEXT[0] || !value.every((entry) => typeof entry === 'string')) refuse('malformed', `${what} doesn't begin with the ZCAP context`)
+  if (!sameJson(value, CONTEXT)) refuse('malformed', `${what} doesn’t have the ZCAP contexts of this profile`)
 }
 function checkDid(value: unknown, what: string): string {
   if (typeof value !== 'string' || !value.startsWith('did:')) refuse('malformed', `${what} is not a DID`)
@@ -95,30 +99,40 @@ function checkSuite(proof: Json) {
   if (proof.type !== 'DataIntegrityProof' || proof.cryptosuite !== 'eddsa-jcs-2022') refuse('unsupported', 'the proof is not eddsa-jcs-2022')
 }
 
+/** The host of a did:web, with any port. */
+export const didWebHost = (did: string) => /^did:web:([a-z0-9.-]+(?:%3A\d{1,5})?)(?::[A-Za-z0-9._-]+)*$/.exec(did)?.[1]?.replace('%3A', ':')
+/** A did:web with a path: one of its own, beside that of the service it is for. */
+const isStatusDid = (did: string) => didWebHost(did) !== undefined && did.split(':').length > 3
+
 export const rootOf = (did: string) => `urn:zcap:root:${encodeURIComponent(did)}`
 
 // ---- The delegation ----
 
 export type Terms = { agent: string; name: string; type: DelegateType; role: string; days: number; status: Status }
 
-/** The principal signs a permission. */
-export function delegate(terms: Terms, principal: Signer, now: number): Promise<Delegation> {
-  const root = rootOf(principal.did)
-  const created = Math.floor(now / 1000) * 1000
-  const capability: Omit<Delegation, 'proof'> = {
+/** What a permission by `principal` says: all of it but the signature. */
+export function capability({ agent, name, type, role, status }: Omit<Terms, 'days'>, about: { id: string; principal: string; expires: string }): Omit<Delegation, 'proof'> {
+  const { statusListCredential, statusListIssuer, statusListIndex } = status
+  return {
     '@context': CONTEXT,
-    id: `urn:uuid:${crypto.randomUUID()}`,
-    parentCapability: root,
-    controller: terms.agent,
-    invocationTarget: principal.did,
-    allowedAction: [terms.role],
-    expires: timeText(created + terms.days * DAY_MS),
+    id: about.id,
+    parentCapability: rootOf(about.principal),
+    controller: agent,
+    invocationTarget: about.principal,
+    allowedAction: [role],
+    expires: about.expires,
     caveat: [
-      { type: 'CawgDelegatePolicy', delegateType: terms.type, delegateName: terms.name },
-      { type: 'CawgDelegationStatus', statusPurpose: 'revocation', statusListIndex: terms.status.statusListIndex, statusListCredential: terms.status.statusListCredential },
+      { type: 'CawgDelegatePolicy', delegateType: type, delegateName: name },
+      { type: 'CawgDelegationStatus', statusPurpose: 'revocation', statusListCredential, statusListIssuer, statusListIndex },
     ],
   }
-  return addProof(capability, principal, timeText(created), { proofPurpose: 'capabilityDelegation', capabilityChain: [root] })
+}
+
+/** The principal signs a permission. */
+export function delegate(terms: Terms, principal: Signer, now: number): Promise<Delegation> {
+  const created = Math.floor(now / 1000) * 1000
+  const unsigned = capability(terms, { id: `urn:uuid:${crypto.randomUUID()}`, principal: principal.did, expires: timeText(created + terms.days * DAY_MS) })
+  return addProof(unsigned, principal, timeText(created), { proofPurpose: 'capabilityDelegation', capabilityChain: [unsigned.parentCapability] })
 }
 
 export type Permission = {
@@ -160,9 +174,10 @@ export async function readDelegation(value: unknown): Promise<Permission> {
   if (!(DELEGATE_TYPES as readonly unknown[]).includes(policy.delegateType)) refuse('malformed', 'unknown kind of agent')
   if (!isPlainName(policy.delegateName)) refuse('malformed', 'the agent’s name can’t be shown')
   const type = policy.delegateType as DelegateType
-  const status = object(only('CawgDelegationStatus'), 'the status', ['type', 'statusPurpose', 'statusListIndex', 'statusListCredential'])
+  const status = object(only('CawgDelegationStatus'), 'the status', ['type', 'statusPurpose', 'statusListCredential', 'statusListIssuer', 'statusListIndex'])
   if (status.statusPurpose !== 'revocation' || !/^(0|[1-9]\d{0,9})$/.test(String(status.statusListIndex)) || typeof status.statusListIndex !== 'string') refuse('malformed', 'the status is not a revocation entry')
   if (typeof status.statusListCredential !== 'string' || !URL.canParse(status.statusListCredential)) refuse('malformed', 'the status list has no address')
+  if (typeof status.statusListIssuer !== 'string' || !isStatusDid(status.statusListIssuer)) refuse('malformed', 'the status doesn’t say who signs its list')
 
   const proof = object(zcap.proof, 'the delegation’s proof', ['@context', 'type', 'cryptosuite', 'created', 'proofPurpose', 'capabilityChain', 'verificationMethod', 'proofValue'])
   checkSuite(proof)
@@ -183,7 +198,7 @@ export async function readDelegation(value: unknown): Promise<Permission> {
     roles,
     created,
     expires,
-    status: { statusListIndex: status.statusListIndex as string, statusListCredential: status.statusListCredential as string },
+    status: { statusListCredential: status.statusListCredential as string, statusListIssuer: status.statusListIssuer as string, statusListIndex: status.statusListIndex as string },
   }
 }
 

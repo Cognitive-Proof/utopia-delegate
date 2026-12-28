@@ -16,6 +16,7 @@ import { loadConfig } from '../src/config'
 import { delegate, ICA, invoke, type SignerPayload, type Status } from '../src/zcap/profile'
 import { newSigner, type Signer, toBase58 } from '../src/zcap/proof'
 import { startFakeId } from './fake-id'
+import { startFakeVerifier } from './fake-verifier'
 
 export const MONGO = process.env.TEST_MONGODB_URI ?? 'mongodb://127.0.0.1:27110'
 export const run = promisify(execFile)
@@ -62,9 +63,12 @@ export async function startWorld(ports: { service: number; id: number }, realId?
   const secret = randomUUID() + randomUUID()
   const id = await startFakeId({ port: ports.id, clientId: 'utopia-delegate', clientSecret: secret })
   const tsa = await startTsa(dir)
+  const verifier = await startFakeVerifier()
   const keyFile = path.join(dir, 'service.pem')
   const serviceKey = generateKeyPairSync('ed25519')
   writeFileSync(keyFile, serviceKey.privateKey.export({ type: 'pkcs8', format: 'pem' }))
+  const statusKeyFile = path.join(dir, 'status.pem')
+  writeFileSync(statusKeyFile, generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }))
   const url = `http://localhost:${ports.service}`
   const dbName = `utopia_delegate_test_${ports.service}`
   const config = await loadConfig({
@@ -73,18 +77,21 @@ export async function startWorld(ports: { service: number; id: number }, realId?
     SERVICE_DID: serviceDid?.(serviceKey.publicKey.export({ format: 'jwk' })) ?? DID,
     MONGODB_URI: `${MONGO}/${dbName}`,
     SIGNING_KEY_FILE: keyFile,
+    STATUS_KEY_FILE: statusKeyFile,
     UTOPIA_ID_URL: realId?.issuer ?? id.issuer,
     UTOPIA_ID_CLIENT_ID: 'utopia-delegate',
     UTOPIA_ID_CLIENT_SECRET: realId?.clientSecret ?? secret,
     TIME_STAMP_URL: tsa.url,
+    VERIFIER_URL: verifier.url,
   })
   const mongo = await new MongoClient(config.mongoUri).connect()
   const db: Db = mongo.db()
   await db.dropDatabase()
-  const { app, store } = await createApp({ config, db })
+  const { app, store, wallets } = await createApp({ config, db })
   const server = await new Promise<Server>((resolve) => {
     const s = app.listen(ports.service, () => resolve(s))
   })
+  wallets.attach(server)
   return {
     url,
     dir,
@@ -92,9 +99,11 @@ export async function startWorld(ports: { service: number; id: number }, realId?
     store,
     id,
     tsa,
+    verifier,
     config,
     async end() {
-      for (const s of [server, id.server, tsa.server]) {
+      wallets.close()
+      for (const s of [server, id.server, tsa.server, verifier.server]) {
         s.close()
         s.closeAllConnections()
       }
