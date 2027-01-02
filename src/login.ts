@@ -1,8 +1,10 @@
 // Signing in with a Citizen Card, through Utopia ID (OpenID Connect). The wallet is asked for the card every time: Utopia
-// ID keeps no session. We learn the name on the card and an identifier that is only for this service.
+// ID keeps no session. We learn the name on the card, an identifier that is only
+// for this service, and which key presented the card: it ties what was signed in a wallet to the person.
 import * as client from 'openid-client'
 
 import type { Config } from './config'
+import { isDidKey } from './zcap/proof'
 
 export type Login = { state: string; nonce: string; verifier: string }
 
@@ -31,7 +33,7 @@ export function createLogin({ utopiaId, publicUrl }: Pick<Config, 'utopiaId' | '
       const login = { state: client.randomState(), nonce: client.randomNonce(), verifier: client.randomPKCECodeVerifier() }
       const location = client.buildAuthorizationUrl(await configuration(), {
         redirect_uri: redirectUri,
-        scope: 'openid profile',
+        scope: 'openid profile card_key',
         state: login.state,
         nonce: login.nonce,
         code_challenge: await client.calculatePKCECodeChallenge(login.verifier),
@@ -39,7 +41,7 @@ export function createLogin({ utopiaId, publicUrl }: Pick<Config, 'utopiaId' | '
       })
       return { login, location: location.href }
     },
-    async finish(query: string, login: Login): Promise<{ sub: string; name: string }> {
+    async finish(query: string, login: Login): Promise<{ sub: string; name: string; cardKey?: string }> {
       const config = await configuration()
       const tokens = await client.authorizationCodeGrant(config, new URL(`${redirectUri}${query}`), {
         pkceCodeVerifier: login.verifier,
@@ -51,7 +53,7 @@ export function createLogin({ utopiaId, publicUrl }: Pick<Config, 'utopiaId' | '
       const card = await client.fetchUserInfo(config, tokens.access_token, sub)
       const name = [card.given_name, card.family_name].filter((part) => typeof part === 'string' && part).join(' ')
       if (!name) throw new Error('Utopia ID sent no name')
-      return { sub, name }
+      return { sub, name, ...(isDidKey(card.card_key) ? { cardKey: card.card_key } : {}) }
     },
   }
 }

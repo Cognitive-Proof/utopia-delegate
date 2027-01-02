@@ -31,7 +31,7 @@ before(async () => {
   writeKeys(path.join(dir, 'keys.json'), [newKey(), newKey()])
   writeFileSync(
     path.join(dir, 'clients.json'),
-    JSON.stringify({ clients: [{ id: 'utopia-delegate', name: 'Utopia Delegation Service', redirectUris: [`http://localhost:${PORT}/callback`], scopes: ['openid', 'profile'] }] }),
+    JSON.stringify({ clients: [{ id: 'utopia-delegate', name: 'Utopia Delegation Service', redirectUris: [`http://localhost:${PORT}/callback`], scopes: ['openid', 'profile', 'card_key'] }] }),
   )
   const secret = () => randomBytes(32).toString('hex')
   const clientSecret = secret()

@@ -24,9 +24,9 @@ export function toBase58(bytes: Uint8Array): string {
   return out
 }
 
-export function fromBase58(text: string): Bytes {
-  // Nothing here is longer than a signature. Without a limit, a long text would cost quadratic time
-  if (text.length > 128) throw new Error('too long for base58')
+export function fromBase58(text: string, longest = 128): Bytes {
+  // Most of what is read here is no longer than a signature. Without a limit, a long text would cost quadratic time
+  if (text.length > longest) throw new Error('too long for base58')
   let n = 0n
   for (const char of text) {
     const digit = ALPHABET.indexOf(char)

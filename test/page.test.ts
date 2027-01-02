@@ -5,6 +5,8 @@ import { after, before, test } from 'node:test'
 
 import { type Browser, chromium, type Page } from 'playwright'
 
+import { FakeWallet } from './fake-wallet'
+import { PIURI } from '../src/didcomm/message'
 import { ask, invoke, newSigner, payload, startWorld, type World } from './helpers'
 
 let world: World
@@ -58,6 +60,49 @@ test('Alice gives a permission, and revokes it', async () => {
   assert.deepEqual(errors, [])
 })
 
+test('Alice approves in her wallet, then says whose card it was', async () => {
+  const agent = await newSigner()
+  const { page, errors } = await open(`/?agent=${agent.did}&name=Helper`)
+  await page.getByRole('button', { name: 'Approve in your wallet' }).click()
+  await page.getByRole('heading', { name: 'Approve in your wallet' }).waitFor()
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
+  await page.getByRole('button', { name: 'Copy the request' }).click()
+  await page.getByRole('button', { name: 'Copied' }).waitFor()
+  const wallet = await (await FakeWallet.new()).open(await page.evaluate(() => navigator.clipboard.readText()))
+  // What the code says is the same, and there is something in it
+  assert.ok(await page.locator('canvas').evaluate((canvas: HTMLCanvasElement) => new Set(canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height).data).size > 1))
+  const request = await wallet.asked()
+  await page.getByText('Approve it there').waitFor()
+  await wallet.grant(request, 'pseudonymous')
+  const { link_url } = (await wallet.next('ack')).body as { link_url: string }
+  wallet.close()
+  await page.getByRole('heading', { name: 'Helper can sign for you' }).waitFor()
+  await page.getByText('Files don’t say your name.').waitFor()
+  await page.getByRole('alert').getByText('doesn’t work yet').waitFor()
+
+  world.id.cardKeys.alice = wallet.signer.did
+  await page.goto(world.url + new URL(link_url).pathname)
+  await page.getByRole('button', { name: 'Continue with your Citizen Card' }).click()
+  await page.getByRole('link', { name: 'alice' }).click()
+  await page.getByText('don’t say your name').waitFor()
+  assert.deepEqual(errors, [])
+})
+
+test('Alice declines in her wallet; an invitation opened in a browser', async () => {
+  const { page, errors } = await open(`/?agent=${(await newSigner()).did}&name=Helper`)
+  const answer = page.waitForResponse(`${world.url}/api/wallet`)
+  await page.getByRole('button', { name: 'Approve in your wallet' }).click()
+  const { invitation } = await (await answer).json()
+  const wallet = await (await FakeWallet.new()).open(invitation)
+  const request = await wallet.asked()
+  wallet.send(wallet.compose(`${PIURI}/decline`, { reason: 'no' }, { thid: request.id, expires_time: request.expires_time }))
+  await page.getByRole('alert').getByText('You declined it').waitFor()
+  wallet.close()
+  await page.goto(invitation)
+  await page.getByRole('heading', { name: 'Open this in your wallet' }).waitFor()
+  assert.deepEqual(errors, [])
+})
+
 test('the card isn’t shown; a visit that is over; a bad agent ID', async () => {
   const agent = await newSigner()
   const { page } = await open(`/?agent=${agent.did}&name=Helper`)
@@ -103,4 +148,8 @@ test('nothing runs off the side of a phone', async () => {
   await page.getByRole('link', { name: 'alice' }).click()
   await page.getByRole('button', { name: 'Revoke' }).first().waitFor()
   await fits('permissions')
+  await page.goto(`${world.url}/?agent=${(await newSigner()).did}&name=Helper`)
+  await page.getByRole('button', { name: 'Approve in your wallet' }).click()
+  await page.locator('canvas').waitFor()
+  await fits('wallet')
 })

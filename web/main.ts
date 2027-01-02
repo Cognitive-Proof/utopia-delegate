@@ -1,12 +1,15 @@
 // The delegation page. The person chooses, shows their Citizen Card, and approves. Only then is a key made: in memory, for
 // this one permission, and never stored. When `give` returns, nothing refers to it any more.
+import { toCanvas } from 'qrcode'
+
 import { bindingMessage } from '../src/binding'
 import { delegate, DELEGATE_TYPES, type DelegateType, MAX_DAYS, type Status } from '../src/zcap/profile'
 import { newSigner, toBase58 } from '../src/zcap/proof'
 
 type Draft = { agent: string; name: string; type: DelegateType; role: string; days: number }
 type Visit = { service: string; name: string; draft: Draft; challenge: string; status: Status; now: number }
-type Permission = { id: string; name: string; type: DelegateType; role: string; agent: string; created: number; expires: number; state: 'active' | 'ended' | 'revoked'; url: string; delegation: unknown }
+type Permission = { id: string; name: string; type: DelegateType; role: string; agent: string; created: number; expires: number; state: 'active' | 'ended' | 'revoked'; url: string; delegation: unknown; attribution?: 'public' | 'pseudonymous' }
+type Exchange = { state: 'waiting' | 'asked' | 'granted' | 'declined' | 'failed' | 'expired'; permission?: Permission; linked?: boolean }
 
 const TYPES: Record<DelegateType, string> = { 'cawg.ai_agent': 'AI agent', 'cawg.human': 'Person', 'cawg.organization': 'Organization' }
 const ROLES: Record<string, [name: string, does: string]> = {
@@ -107,7 +110,8 @@ function choose() {
         const data = new FormData(form)
         const text = (name: string) => String(data.get(name) ?? '').trim()
         const draft = { agent: text('agent'), name: text('name'), type: text('type') as DelegateType, role: text('role'), days: Number(text('days')) }
-        void busy(form.querySelector('button')!, () => signIn({ purpose: 'delegate', draft }))
+        const button = event.submitter as HTMLButtonElement
+        void busy(button, () => (button.value === 'wallet' ? askWallet(draft) : signIn({ purpose: 'delegate', draft })))
       },
     },
     h('label', {}, 'Agent’s name', h('input', { name: 'name', required: true, maxlength: 80, autocomplete: 'off', value: asked.get('name') ?? '' })),
@@ -125,10 +129,58 @@ function choose() {
       h('label', {}, 'How long', days),
     ),
     h('label', {}, 'Role it can sign in', h('select', { name: 'role' }, ...options(Object.entries(ROLES).map(([value, [name, does]]) => [value, `${name} (${does})`]), role))),
-    h('div', { class: 'actions' }, h('button', {}, 'Continue with your Citizen Card')),
+    h('div', { class: 'actions' }, h('button', {}, 'Continue with your Citizen Card'), h('button', { class: 'second', value: 'wallet' }, 'Approve in your wallet')),
+    h('p', { class: 'hint' }, 'In your wallet, the permission is signed on your own device, and you choose whether files say your name.'),
   )
   const trouble = PROBLEMS[asked.get('problem') ?? '']
   show('Let an agent sign for you', trouble && problem(trouble), h('p', { class: 'lead' }, 'It can then sign files in your name, in one role, until the time you choose. Every file says that the agent signed.'), form)
+}
+
+// ---- Approve in a wallet ----
+
+async function askWallet(draft: Draft) {
+  const { id, invitation, expires } = await api<{ id: string; invitation: string; expires: number }>('wallet', { draft })
+  const code = h('canvas', { class: 'code', role: 'img', 'aria-label': 'QR code of the request' })
+  await toCanvas(code, invitation, { errorCorrectionLevel: 'L', margin: 2, width: 300 })
+  const state = h('p', { class: 'hint', role: 'status' }, 'Waiting for your wallet.')
+  const copy = copyButton('Copy the request', invitation, 'second')
+  show(
+    'Approve in your wallet',
+    h('p', { class: 'lead' }, `Scan this with your wallet to let ${draft.name} sign for you, or paste it there.`),
+    h('section', { class: 'card' }, code, state, h('div', { class: 'actions' }, copy, h('a', { class: 'button second', href: '/' }, 'Cancel')), h('p', { class: 'hint' }, `Good until ${when(expires)}, for one wallet.`)),
+  )
+  while (code.isConnected) {
+    await new Promise((resolve) => setTimeout(resolve, 1500))
+    // A connection that drops for a moment changes nothing
+    const now = await api<Exchange>(`wallet/${id}`).catch((error: Failed) => {
+      if (error.code === 'offline') return undefined
+      throw error
+    })
+    if (!now || !code.isConnected || now.state === 'waiting') continue
+    if (now.state === 'asked') state.textContent = 'Your wallet has the request. Approve it there.'
+    else if (now.state === 'granted') return given(now.permission!, now.linked ? 'wallet' : 'unlinked')
+    else return show('No permission was given', problem({ declined: 'You declined it in your wallet.', expired: 'Your wallet didn’t answer in time.', failed: 'Your wallet’s answer wasn’t accepted. The wallet says why.' }[now.state]), h('div', { class: 'actions' }, h('a', { class: 'button', href: '/' }, 'Start again')))
+  }
+}
+
+/** Where an invitation leads that was opened in a browser, not a wallet. */
+function inWallet() {
+  const text = h('p', { class: 'id' }, location.href)
+  show(
+    'Open this in your wallet',
+    h('p', { class: 'lead' }, 'Someone wants you to let an agent sign for you. Only a wallet can show what it is, and answer.'),
+    h('section', { class: 'card' }, h('p', {}, 'Paste this in your wallet:'), text, h('div', { class: 'actions' }, copyButton('Copy the request', location.href))),
+  )
+}
+
+/** After a permission given in a wallet with a card we haven't seen: whose card is it? */
+function link() {
+  const button: HTMLButtonElement = h('button', { type: 'button', onclick: () => busy(button, () => signIn({ purpose: 'manage' })) }, 'Continue with your Citizen Card')
+  show(
+    'One more step',
+    h('p', { class: 'lead' }, 'Your permission doesn’t work yet. Show the same Citizen Card, from the same wallet, once.'),
+    h('section', { class: 'card' }, h('p', {}, 'Then you can see and revoke here all that you gave with this card, even if you lose your wallet.'), h('div', { class: 'actions' }, button)),
+  )
 }
 
 // ---- Approve ----
@@ -172,32 +224,38 @@ async function approve() {
   )
 }
 
-function given(permission: Permission) {
-  history.replaceState(null, '', '/')
+function copyButton(label: string, text: string, kind?: string): HTMLButtonElement {
   const copy: HTMLButtonElement = h(
     'button',
     {
       type: 'button',
+      class: kind,
       onclick: () =>
         busy(copy, async () => {
-          await navigator.clipboard.writeText(permission.url).catch(() => {
-            throw new Failed('clipboard', 'This browser didn’t allow copying. Select the link and copy it.')
+          await navigator.clipboard.writeText(text).catch(() => {
+            throw new Failed('clipboard', 'This browser didn’t allow copying. Select the text and copy it.')
           })
           copy.textContent = 'Copied'
           await new Promise((resolve) => setTimeout(resolve, 1500))
         }),
     },
-    'Copy the link',
+    label,
   )
+  return copy
+}
+
+function given(permission: Permission, by: 'page' | 'wallet' | 'unlinked' = 'page') {
+  history.replaceState(null, '', '/')
   show(
     `${permission.name} can sign for you`,
-    h('p', { class: 'lead' }, `Until ${when(permission.expires)}. The key you signed with is gone; nobody can use it again.`),
+    h('p', { class: 'lead' }, `Until ${when(permission.expires)}. ${by === 'page' ? 'The key you signed with is gone; nobody can use it again.' : permission.attribution === 'public' ? 'Files say your name.' : 'Files don’t say your name.'}`),
+    by === 'unlinked' && problem('It doesn’t work yet: sign in once with the same Citizen Card, on the page that your wallet opened, or with “Your permissions” above.'),
     h(
       'section',
       { class: 'card' },
       h('p', {}, 'Give the agent this link to your permission:'),
       h('a', { class: 'id', href: permission.url }, permission.url),
-      h('div', { class: 'actions' }, copy),
+      h('div', { class: 'actions' }, copyButton('Copy the link', permission.url)),
       h('p', { class: 'hint' }, 'To revoke it, choose “Your permissions” and show your Citizen Card again.'),
     ),
   )
@@ -230,7 +288,7 @@ async function permissions() {
       'article',
       { class: 'card' },
       h('div', { class: 'row' }, h('h2', {}, permission.name), h('span', { class: `state ${state}` }, { active: 'Active', ended: 'Ended', revoked: 'Revoked' }[state])),
-      terms(['Role', ROLES[permission.role]?.[0] ?? permission.role], ['Given', when(permission.created)], [permission.expires > Date.now() ? 'Ends' : 'Ended', when(permission.expires)], ['Agent’s ID', h('span', { class: 'id' }, permission.agent)]),
+      terms(['Role', ROLES[permission.role]?.[0] ?? permission.role], ['Given', when(permission.created)], ...(permission.attribution ? [['Files', permission.attribution === 'public' ? 'say your name' : 'don’t say your name'] as [string, Child]] : []), [permission.expires > Date.now() ? 'Ends' : 'Ended', when(permission.expires)], ['Agent’s ID', h('span', { class: 'id' }, permission.agent)]),
       state === 'active' && h('div', { class: 'actions' }, revoke),
     )
     return article
@@ -248,7 +306,7 @@ async function permissions() {
 const mine = document.querySelector<HTMLButtonElement>('#mine')!
 mine.addEventListener('click', () => busy(mine, () => signIn({ purpose: 'manage' })))
 
-const pages: Record<string, () => unknown> = { '/approve': approve, '/permissions': permissions }
+const pages: Record<string, () => unknown> = { '/approve': approve, '/permissions': permissions, '/wallet': inWallet, '/link': link }
 try {
   await (pages[location.pathname] ?? choose)()
 } catch (error) {

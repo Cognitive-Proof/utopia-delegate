@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
 import { checkEvidence, delegate, type Delegation, DelegationError, ICA, invoke, type Invocation, isPlainName, readDelegation, readInvocation, type SignerPayload, type Terms } from '../src/zcap/profile'
-import { addProof, fromBase58, isDidKey, newSigner, type Signer, toBase58 } from '../src/zcap/proof'
+import { addProof, fromBase58, isDidKey, newSigner, proofHolds, publicKeyOf, type Signer, toBase58 } from '../src/zcap/proof'
 
 const vectors = JSON.parse(readFileSync(new URL('./vectors/proposal.json', import.meta.url), 'utf8')) as { delegation: Delegation; invocation: Invocation }
 const NOW = Date.parse('2027-01-05T09:00:00Z')
@@ -17,7 +17,7 @@ const payload = (over: Partial<SignerPayload> = {}): SignerPayload => ({
 const alice = await newSigner()
 const agent = await newSigner()
 const other = await newSigner()
-const terms: Terms = { agent: agent.did, name: 'Example Editing Agent', type: 'cawg.ai_agent', role: 'cawg.editor', days: 3, status: { statusListIndex: '48213', statusListCredential: 'https://delegate.example/status/1' } }
+const terms: Terms = { agent: agent.did, name: 'Example Editing Agent', type: 'cawg.ai_agent', role: 'cawg.editor', days: 3, status: { statusListIndex: '48213', statusListCredential: 'https://delegate.example/status/1', statusListIssuer: 'did:web:delegate.example:status' } }
 
 const fails = (work: Promise<unknown>, problem: string) =>
   assert.rejects(work, (error) => {
@@ -34,13 +34,23 @@ const resign = async (document: any, signer: Signer, change: (copy: any) => void
   return addProof(rest, signer, created, extra)
 }
 
-test('the proposal’s signed examples verify', async () => {
-  const permission = await readDelegation(vectors.delegation)
-  assert.equal(permission.name, 'Example Editing Agent')
-  assert.deepEqual(permission.roles, ['cawg.editor'])
-  const use = await readInvocation(vectors.invocation)
-  assert.equal(use.role, 'cawg.editor')
-  await checkEvidence(vectors.invocation, { payload: vectors.invocation.c2paAsset, subject: permission.principal, signedAt: Date.parse('2027-01-06T14:30:02Z') })
+test('the proposal’s signed examples: good signatures, but not of this revision', async () => {
+  const { delegation, invocation } = vectors
+  assert.ok(await proofHolds(delegation, publicKeyOf(delegation.invocationTarget)))
+  assert.ok(await proofHolds(invocation, publicKeyOf(delegation.controller)))
+  await fails(readDelegation(delegation), 'malformed')
+  await fails(readInvocation(invocation), 'malformed')
+})
+
+test('the revision 3 examples verify', async () => {
+  for (const name of ['zcap-public', 'zcap-card-public', 'zcap-card-pseudonymous']) {
+    const { messages } = JSON.parse(readFileSync(new URL(`./vectors/${name}.json`, import.meta.url), 'utf8'))
+    const [request, grant] = messages
+    const permission = await readDelegation(grant.attachments.find((a: any) => a.id === 'delegation').data.json)
+    assert.equal(permission.principal, grant.body.principal_key)
+    assert.equal(permission.agent, request.body.delegation.agent)
+    assert.deepEqual(permission.status, request.body.delegation.status)
+  }
 })
 
 test('a delegation says what was granted', async () => {
@@ -71,6 +81,8 @@ test('the profile’s rules hold even for well-signed delegations', async () => 
   const good = await delegate(terms, alice, NOW)
   const cases: [string, (z: any) => void][] = [
     ['malformed', (z) => (z['@context'] = ['https://example.com/'])],
+    ['malformed', (z) => z['@context'].pop()],
+    ['malformed', (z) => z['@context'].push('https://example.com/')],
     ['malformed', (z) => (z.id = 'https://example.com/1')],
     ['malformed', (z) => (z.parentCapability = 'urn:uuid:7c1e3b1a-52a4-4f0e-9a57-0d6f3f1b2c84')],
     ['malformed', (z) => (z.controller = [agent.did, other.did])],
@@ -88,6 +100,9 @@ test('the profile’s rules hold even for well-signed delegations', async () => 
     ['unsupported', (z) => z.caveat.push({ type: 'OnlyOnTuesdays' })],
     ['malformed', (z) => (z.caveat[0].delegateName = 'Alice\u202Etnega')],
     ['malformed', (z) => (z.caveat[1].statusPurpose = 'suspension')],
+    ['malformed', (z) => delete z.caveat[1].statusListIssuer],
+    ['malformed', (z) => (z.caveat[1].statusListIssuer = 'did:web:delegate.example')],
+    ['malformed', (z) => (z.caveat[1].statusListIssuer = alice.did)],
     ['malformed', (z) => (z.nonce = 'what the page would not show')],
     ['malformed', (z) => (z.proof.capabilityChain = [z.parentCapability, z.id])],
     ['malformed', (z) => (z.proof.proofPurpose = 'assertionMethod')],

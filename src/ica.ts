@@ -9,11 +9,13 @@ import { utf8 } from './zcap/proof'
 
 /** Who looked at the person's document. Utopia treats the Citizen Card as a verified one (PLAN.md, phase 6). */
 export const CITIZENSHIP_OFFICE = { id: 'https://citizens.utopia-world.dev', name: 'Utopia Citizenship Office' }
-export type Person = { name: string; verifiedAt: number }
+/** `name`: not there if they are not to be named. `issuer` then says no more than that it knows who holds the key. */
+export type Person = { name?: string; verifiedAt: number }
+const PSEUDONYM = 'dev.utopia-world.pseudonym'
 
-export function icaCredential({ issuer, person, use, invocation, now }: { issuer: string; person: Person; use: Use; invocation: Invocation; now: number }) {
+export function icaCredential({ issuer, service, person, use, invocation, now }: { issuer: string; service: string; person: Person; use: Use; invocation: Invocation; now: number }) {
   return {
-    '@context': ['https://www.w3.org/ns/credentials/v2', 'https://cawg.io/identity/1.1/ica/context/', CONTEXT[2]],
+    '@context': ['https://www.w3.org/ns/credentials/v2', 'https://cawg.io/identity/1.1/ica/context/', CONTEXT[2]!],
     type: ['VerifiableCredential', 'IdentityClaimsAggregationCredential'],
     issuer,
     // No later than the time stamp, whose clock may be a little behind ours. And no validUntil: validators compare it
@@ -21,7 +23,12 @@ export function icaCredential({ issuer, person, use, invocation, now }: { issuer
     validFrom: timeText(Math.min(now, use.invoked)),
     credentialSubject: {
       id: use.permission.principal,
-      verifiedIdentities: [{ type: 'cawg.document_verification', name: person.name, provider: CITIZENSHIP_OFFICE, verifiedAt: timeText(person.verifiedAt) }],
+      verifiedIdentities: [
+        person.name === undefined
+          ? // Not cawg.document_verification: that has to give the name
+            { type: PSEUDONYM, provider: { id: service, name: 'Utopia Delegation Service' }, verifiedAt: timeText(person.verifiedAt) }
+          : { type: 'cawg.document_verification', name: person.name, provider: CITIZENSHIP_OFFICE, verifiedAt: timeText(person.verifiedAt) },
+      ],
       c2paAsset: use.payload,
     },
     evidence: [{ type: ['CawgDelegationEvidence'], invocation }],

@@ -150,7 +150,9 @@ fn sign(input: &Path, output: &Path, key: AgentKey, permission: Value, service: 
     let action = if ai { json!({ "action": "c2pa.edited", "digitalSourceType": "http://cv.iptc.org/newscodes/digitalsourcetype/compositeWithTrainedAlgorithmicMedia" }) } else { json!({ "action": "c2pa.edited" }) };
     let definition = json!({
         "claim_generator_info": [{ "name": "Utopia example agent", "version": env!("CARGO_PKG_VERSION") }],
-        "assertions": [{ "label": "c2pa.actions", "data": { "actions": [action] } }],
+        // `created`: c2pa-rs then puts its `c2pa.opened` at the front of this list. Otherwise it goes in a second
+        // actions assertion, and the first one doesn't start with it, as C2PA requires
+        "assertions": [{ "label": "c2pa.actions", "created": true, "data": { "actions": [action] } }],
     });
     let mut builder = Builder::from_context(Context::new()).with_definition(definition.to_string().as_str())?;
     builder.set_intent(BuilderIntent::Edit);

@@ -104,7 +104,7 @@ test('a permission that has ended, or was made elsewhere, gets nothing', async (
   // Well signed, by a key that no one here has shown to be theirs
   const stranger = await newSigner()
   const { delegate } = await import('../src/zcap/profile')
-  const status = { statusListIndex: '5', statusListCredential: `${world.url}/status/1` }
+  const status = { statusListIndex: '5', statusListCredential: `${world.url}/status/1`, statusListIssuer: `${DID}:status` }
   const foreign = await delegate({ ...DRAFT, agent: agent.did, status }, stranger, Date.now())
   assert.equal((await ask(world, await invoke(foreign, payload(), agent, Date.now()))).error, 'cawg.delegation.principal_mismatch')
 
@@ -166,7 +166,7 @@ test('only what was shown can be signed, by a key proven in this visit', async (
   const alice = new Visitor(world)
   await alice.signIn('alice', { purpose: 'delegate', draft: { ...DRAFT, agent: agent.did } })
   const other = await newSigner()
-  for (const terms of [{ role: 'cawg.creator' }, { days: 7 }, { agent: other.did }, { name: 'Another' }, { type: 'cawg.human' }, { status: { statusListIndex: '1', statusListCredential: `${world.url}/status/1` } }]) {
+  for (const terms of [{ role: 'cawg.creator' }, { days: 7 }, { agent: other.did }, { name: 'Another' }, { type: 'cawg.human' }, { status: { statusListIndex: '1', statusListCredential: `${world.url}/status/1`, statusListIssuer: `${DID}:status` } }]) {
     assert.equal((await alice.api('permissions', await alice.sign({ terms }))).body.error, 'not_as_asked', JSON.stringify(terms))
   }
   assert.equal((await alice.api('permissions', await alice.sign({ at: Date.now() - 600_000 }))).body.error, 'not_now')
@@ -244,12 +244,15 @@ test('opening the page wakes Utopia ID, but not every time', async () => {
   assert.equal(world.id.woken, 1)
 })
 
-test('the status list is signed by the service', async () => {
+test('the status list is signed by a key that does nothing else', async () => {
   const list = (await (await fetch(`${world.url}/status/1`)).json()) as any
-  const didDocument = world.config.key.didDocument as any
+  const didDocument = (await (await fetch(`${world.url}/status/did.json`)).json()) as any
+  assert.equal(didDocument.id, `${DID}:status`)
+  assert.equal(list.issuer, didDocument.id)
   const method = didDocument.assertionMethod.find((m: any) => m.id === list.proof.verificationMethod)
   assert.ok(await proofHolds(list, publicKeyOf(`did:key:${method.publicKeyMultibase}`)))
   assert.equal(fromBase58(method.publicKeyMultibase.slice(1)).length, 34)
+  assert.ok(!JSON.stringify(world.config.key.didDocument).includes(method.publicKeyMultibase))
   assert.equal(gunzipSync(Buffer.from(list.credentialSubject.encodedList.slice(1), 'base64url')).length, 16_384)
 })
 

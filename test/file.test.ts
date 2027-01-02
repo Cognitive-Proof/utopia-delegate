@@ -37,7 +37,8 @@ async function check(name: string, trust = DID) {
   const manifest = report.manifests[report.active_manifest]
   const results = report.validation_results.activeManifest
   const codes = (kind: string) => (results[kind] ?? []).map((item: any) => item.code as string)
-  return { success: codes('success'), problems: [...codes('informational'), ...codes('failure')], identity: manifest.assertions.find((a: any) => a.label.startsWith('cawg.identity'))?.data, state: report.validation_state }
+  const actions = manifest.assertions.filter((a: any) => a.label.startsWith('c2pa.actions')).map((a: any) => a.data.actions)
+  return { actions, ingredients: manifest.ingredients, success: codes('success'), problems: [...codes('informational'), ...codes('failure')], identity: manifest.assertions.find((a: any) => a.label.startsWith('cawg.identity'))?.data, state: report.validation_state }
 }
 const cawg = (codes: string[]) => codes.filter((code) => code.startsWith('cawg.'))
 
@@ -53,6 +54,19 @@ test('delegate → sign → check → revoke → refused → the first file stil
   assert.ok(first.success.includes('cawg.ica.credential_valid'), JSON.stringify(first, null, 1))
   assert.ok(first.success.includes('cawg.ica.time_stamp.validated'))
   assert.deepEqual(cawg(first.problems), [])
+
+  // One list of actions, which starts with opening the parent: other validators refuse the file otherwise
+  assert.equal(first.actions.length, 1, JSON.stringify(first.actions))
+  const [opened, edited, ...more] = first.actions[0]
+  assert.equal(opened.action, 'c2pa.opened')
+  assert.equal(first.ingredients.length, 1)
+  assert.equal(first.ingredients[0].relationship, 'parentOf')
+  assert.deepEqual(opened.parameters.ingredients.map((a: any) => a.url.split('/').at(-1)), [first.ingredients[0].label])
+  assert.equal(edited.action, 'c2pa.edited')
+  assert.match(edited.digitalSourceType, /\/compositeWithTrainedAlgorithmicMedia$/)
+  assert.deepEqual(more, [])
+  // Alice's credential covers those actions, and the picture
+  assert.deepEqual(first.identity.c2paAsset.referenced_assertions.map((a: any) => a.url.split('/').at(-1)).sort(), ['c2pa.actions.v2', 'c2pa.hash.data'])
 
   // What the Verifier page will do beyond c2pa-rs: check the delegation, and name both
   // (c2pa-rs reports hashes as lists of numbers)

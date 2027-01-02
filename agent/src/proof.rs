@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 pub fn context() -> Value {
-    json!(["https://w3id.org/zcap/v1", "https://w3id.org/security/data-integrity/v2", "https://cawg.io/identity/1.5/delegation/context/"])
+    json!(["https://w3id.org/zcap/v1", "https://w3id.org/security/data-integrity/v2", "https://cawg.io/identity/1.5/delegation/context/", "https://cawg.io/delegation/status/v3"])
 }
 
 pub fn now() -> Result<String> {

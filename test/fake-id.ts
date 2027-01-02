@@ -19,7 +19,7 @@ export async function startFakeId({ port, clientId, clientSecret }: { port: numb
   const { privateKey, publicKey } = await generateKeyPair('ES256')
   const codes = new Map<string, { citizen: Citizen; nonce: string; challenge: string; redirectUri: string }>()
   const tokens = new Map<string, Citizen>()
-  const fake = { issuer, next: undefined as string | undefined, server: undefined as unknown as Server, wrongNonce: false, woken: 0 }
+  const fake = { issuer, next: undefined as string | undefined, server: undefined as unknown as Server, wrongNonce: false, woken: 0, /** The key of each person's card, once they have one in a wallet. */ cardKeys: {} as Record<string, string> }
   const app = express()
   app.get('/.well-known/openid-configuration', (_req, res) => {
     res.json({
@@ -75,7 +75,8 @@ export async function startFakeId({ port, clientId, clientSecret }: { port: numb
   app.get('/userinfo', (req, res) => {
     const citizen = tokens.get((req.headers.authorization ?? '').replace(/^Bearer /, ''))
     if (!citizen) return void res.status(401).end()
-    res.json(citizen)
+    const who = Object.keys(CITIZENS).find((name) => CITIZENS[name] === citizen)!
+    res.json({ ...citizen, ...(fake.cardKeys[who] ? { card_key: fake.cardKeys[who] } : {}) })
   })
   await new Promise<void>((resolve) => (fake.server = app.listen(port, () => resolve())))
   return fake
