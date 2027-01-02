@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
-import { checkEvidence, delegate, type Delegation, DelegationError, ICA, invoke, type Invocation, isPlainName, readDelegation, readInvocation, type SignerPayload, type Terms } from '../src/zcap/profile'
+import { capability, checkEvidence, CONTEXT, delegate, type Delegation, DelegationError, DISCLOSURE_CONTEXT, ICA, invoke, type Invocation, isPlainName, readDelegation, readInvocation, type SignerPayload, type Terms } from '../src/zcap/profile'
 import { addProof, fromBase58, isDidKey, newSigner, proofHolds, publicKeyOf, type Signer, toBase58 } from '../src/zcap/proof'
 
 const vectors = JSON.parse(readFileSync(new URL('./vectors/proposal.json', import.meta.url), 'utf8')) as { delegation: Delegation; invocation: Invocation }
@@ -164,4 +164,44 @@ test('base58, did:key and names', () => {
   for (const bad of [`${alice.did}#x`, alice.did.replace('z6Mk', 'z16Mk'), 'did:key:z6LSbysY2xFMRpGMhb7tFTLMpeuPRaqaWM1yECx2AtzE3KCc', '', null]) assert.ok(!isDidKey(bad), String(bad))
   for (const good of ['Example Editing Agent', 'Éditeur 编辑']) assert.ok(isPlainName(good))
   for (const bad of ['', ' x', 'a\nb', 'a\u200bb', 'a\u202eb', 'x'.repeat(81), 5]) assert.ok(!isPlainName(bad), String(bad))
+})
+
+test('a disclosure caveat is only for a reader that asks for it', async () => {
+  const principal = await newSigner()
+  const open = { type: 'CawgDelegationDisclosure', delegationService: 'did:web:delegate.example', attribution: 'public', evidenceType: 'card', evidenceDigest: 'A'.repeat(43) }
+  const hidden = { type: 'CawgDelegationDisclosure', delegationService: 'did:web:delegate.example', attribution: 'pseudonymous' }
+  const make = async (caveats: object[], context = DISCLOSURE_CONTEXT) => {
+    const unsigned = capability(terms, { id: 'urn:uuid:7f6f6a0e-6a0c-4a55-9a43-1f2c6c0d5b11', principal: principal.did, expires: '2027-01-08T09:00:00Z' })
+    return (await addProof({ ...unsigned, '@context': context, caveat: [...unsigned.caveat, ...caveats] }, principal, '2027-01-05T09:00:00Z', {
+      proofPurpose: 'capabilityDelegation',
+      capabilityChain: [unsigned.parentCapability],
+    })) as unknown as Delegation
+  }
+  const read = { disclosure: true }
+  const { type: _, ...said } = open
+  assert.deepEqual((await readDelegation(await make([open]), read)).disclosure, said)
+  assert.equal((await readDelegation(await make([hidden]), read)).disclosure?.attribution, 'pseudonymous')
+  // The service doesn't ask, as it can't keep to it yet
+  await fails(readDelegation(await make([open])), 'malformed')
+  await fails(readDelegation(await make([open], CONTEXT)), 'unsupported')
+
+  await fails(readDelegation(await make([open], CONTEXT), read), 'unsupported')
+  for (const caveats of [
+    [],
+    [open, open],
+    [open, hidden],
+    [{ ...hidden, evidenceDigest: open.evidenceDigest }],
+    [{ ...open, evidenceDigest: 'short' }],
+    [{ ...open, evidenceType: 'passport' }],
+    [{ ...open, delegationService: 'https://delegate.example' }],
+    [{ ...open, attribution: 'private' }],
+  ]) await fails(readDelegation(await make(caveats), read), 'malformed')
+  assert.equal((await readDelegation(await delegate(terms, principal, NOW), read)).disclosure, undefined)
+
+  const granted = await make([hidden])
+  const used = await invoke(granted, payload(), agent, NOW + 1000)
+  await fails(readInvocation(used, read), 'malformed') // the contexts of the two differ
+  const same = await resign(used, agent, (copy) => (copy['@context'] = DISCLOSURE_CONTEXT))
+  assert.equal((await readInvocation(same, read)).permission.disclosure?.delegationService, 'did:web:delegate.example')
+  await fails(readInvocation(same), 'malformed')
 })

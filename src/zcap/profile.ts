@@ -11,6 +11,8 @@ export const CONTEXT = [
   'https://cawg.io/identity/1.5/delegation/context/',
   'https://cawg.io/delegation/status/v3',
 ]
+/** A permission that says what may be published about the person. The service can't serve these yet: see `Reading`. */
+export const DISCLOSURE_CONTEXT = [...CONTEXT, 'https://cawg.io/delegation/disclosure/v3']
 export const ICA = 'cawg.identity_claims_aggregation'
 
 /** Named actor roles of Identity Assertion 1.x: the only ones that can be granted here. */
@@ -22,6 +24,12 @@ const DAY_MS = 86_400_000
 
 /** `statusListIssuer` is the did:web that signs the list, and does nothing else. */
 export type Status = { statusListCredential: string; statusListIssuer: string; statusListIndex: string }
+/** What the person lets be published, signed by them, and the one service that may do it. */
+export type Disclosure =
+  | { delegationService: string; attribution: 'pseudonymous' }
+  | { delegationService: string; attribution: 'public'; evidenceType: 'card' | 'x5c'; evidenceDigest: string }
+/** `disclosure`: also take permissions with a disclosure caveat. Only for a reader that acts on `Permission.disclosure`. */
+export type Reading = { disclosure?: boolean }
 export type Delegation = {
   '@context': string[]
   id: string
@@ -87,8 +95,8 @@ export const isUrnUuid = (value: unknown): value is string => typeof value === '
 export const isPlainName = (value: unknown): value is string =>
   typeof value === 'string' && value.length > 0 && value.length <= 80 && value.trim() === value && !/[\p{C}\p{Zl}\p{Zp}]/u.test(value)
 
-function checkContext(value: unknown, what: string) {
-  if (!sameJson(value, CONTEXT)) refuse('malformed', `${what} doesn’t have the ZCAP contexts of this profile`)
+function checkContext(value: unknown, what: string, contexts = [CONTEXT]) {
+  if (!contexts.some((context) => sameJson(value, context))) refuse('malformed', `${what} doesn’t have the ZCAP contexts of this profile`)
 }
 function checkDid(value: unknown, what: string): string {
   if (typeof value !== 'string' || !value.startsWith('did:')) refuse('malformed', `${what} is not a DID`)
@@ -145,12 +153,25 @@ export type Permission = {
   created: number
   expires: number
   status: Status
+  /** Not there in a permission without the caveat. */
+  disclosure?: Disclosure
+}
+
+function readDisclosure(value: Json): Disclosure {
+  const open = value.attribution === 'public'
+  const caveat = object(value, 'the disclosure', ['type', 'delegationService', 'attribution', ...(open ? ['evidenceType', 'evidenceDigest'] : [])])
+  const { delegationService, attribution, evidenceType, evidenceDigest } = caveat as Record<string, string>
+  if (typeof delegationService !== 'string' || !didWebHost(delegationService)) refuse('malformed', 'the disclosure names no service')
+  if (!open && attribution !== 'pseudonymous') refuse('malformed', 'the disclosure is neither public nor pseudonymous')
+  if (open && (!['card', 'x5c'].includes(evidenceType!) || typeof evidenceDigest !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(evidenceDigest))) refuse('malformed', 'the disclosure names no evidence')
+  return (open ? { delegationService, attribution, evidenceType, evidenceDigest } : { delegationService, attribution }) as Disclosure
 }
 
 /** Check a delegation and say what it permits. Not whether it is over, or revoked: that depends on when. */
-export async function readDelegation(value: unknown): Promise<Permission> {
+export async function readDelegation(value: unknown, { disclosure: disclosing = false }: Reading = {}): Promise<Permission> {
   const zcap = object(value, 'the delegation', ['@context', 'id', 'parentCapability', 'controller', 'invocationTarget', 'allowedAction', 'expires', 'caveat', 'proof'])
-  checkContext(zcap['@context'], 'the delegation')
+  checkContext(zcap['@context'], 'the delegation', disclosing ? [CONTEXT, DISCLOSURE_CONTEXT] : undefined)
+  const discloses = sameJson(zcap['@context'], DISCLOSURE_CONTEXT)
   if (!isUrnUuid(zcap.id)) refuse('malformed', 'the delegation’s id is not a urn:uuid')
   const principal = checkDid(zcap.invocationTarget, 'the principal')
   const agent = checkDid(zcap.controller, 'the agent')
@@ -164,7 +185,7 @@ export async function readDelegation(value: unknown): Promise<Permission> {
 
   const caveats = zcap.caveat as Json[]
   if (!Array.isArray(caveats)) refuse('malformed', 'the delegation has no caveats')
-  for (const caveat of caveats) if (!['CawgDelegatePolicy', 'CawgDelegationStatus'].includes(caveat?.type as string)) refuse('unsupported', 'unknown caveat')
+  for (const caveat of caveats) if (!['CawgDelegatePolicy', 'CawgDelegationStatus', ...(discloses ? ['CawgDelegationDisclosure'] : [])].includes(caveat?.type as string)) refuse('unsupported', 'unknown caveat')
   const only = (type: string) => {
     const found = caveats.filter((caveat) => caveat.type === type)
     if (found.length !== 1) refuse('malformed', `the delegation needs one ${type}`)
@@ -178,6 +199,8 @@ export async function readDelegation(value: unknown): Promise<Permission> {
   if (status.statusPurpose !== 'revocation' || !/^(0|[1-9]\d{0,9})$/.test(String(status.statusListIndex)) || typeof status.statusListIndex !== 'string') refuse('malformed', 'the status is not a revocation entry')
   if (typeof status.statusListCredential !== 'string' || !URL.canParse(status.statusListCredential)) refuse('malformed', 'the status list has no address')
   if (typeof status.statusListIssuer !== 'string' || !isStatusDid(status.statusListIssuer)) refuse('malformed', 'the status doesn’t say who signs its list')
+
+  const disclosure = discloses ? readDisclosure(only('CawgDelegationDisclosure')!) : undefined
 
   const proof = object(zcap.proof, 'the delegation’s proof', ['@context', 'type', 'cryptosuite', 'created', 'proofPurpose', 'capabilityChain', 'verificationMethod', 'proofValue'])
   checkSuite(proof)
@@ -199,6 +222,7 @@ export async function readDelegation(value: unknown): Promise<Permission> {
     created,
     expires,
     status: { statusListCredential: status.statusListCredential as string, statusListIssuer: status.statusListIssuer as string, statusListIndex: status.statusListIndex as string },
+    ...(disclosure && { disclosure }),
   }
 }
 
@@ -237,9 +261,8 @@ function readPayload(value: unknown): SignerPayload {
 export type Use = { id: string; permission: Permission; capability: Delegation; payload: SignerPayload; role: string; invoked: number }
 
 /** Check an invocation and the delegation in it: steps 1, 3 and 5 of section 8.1, and that it was made in time. */
-export async function readInvocation(value: unknown): Promise<Use> {
+export async function readInvocation(value: unknown, reading?: Reading): Promise<Use> {
   const invocation = object(value, 'the invocation', ['@context', 'id', 'type', 'c2paAsset', 'proof'])
-  checkContext(invocation['@context'], 'the invocation')
   if (!isUrnUuid(invocation.id) || invocation.type !== 'CawgSignerPayloadInvocation') refuse('malformed', 'not an invocation')
   const payload = readPayload(invocation.c2paAsset)
   const proof = object(invocation.proof, 'the invocation’s proof', [
@@ -247,7 +270,8 @@ export async function readInvocation(value: unknown): Promise<Use> {
   ])
   checkSuite(proof)
   if (proof.proofPurpose !== 'capabilityInvocation') refuse('malformed', 'the proof is not for an invocation')
-  const permission = await readDelegation(proof.capability)
+  const permission = await readDelegation(proof.capability, reading)
+  checkContext(invocation['@context'], 'the invocation', [(proof.capability as Delegation)['@context']])
 
   if (proof.invocationTarget !== permission.principal) refuse('principal_mismatch', 'the invocation is for another principal')
   if (proof.verificationMethod !== methodOf(permission.agent)) refuse('proof_invalid', 'the invocation is signed by another key than the agent’s')
@@ -264,8 +288,8 @@ export async function readInvocation(value: unknown): Promise<Use> {
  * The rest of section 8.1, for a validator that has already checked the identity assertion: the evidence in an ICA
  * credential against that assertion's signer_payload, the credential's subject and the trusted time of signing.
  */
-export async function checkEvidence(invocation: unknown, file: { payload: unknown; subject: unknown; signedAt?: number }): Promise<Use> {
-  const use = await readInvocation(invocation)
+export async function checkEvidence(invocation: unknown, file: { payload: unknown; subject: unknown; signedAt?: number }, reading?: Reading): Promise<Use> {
+  const use = await readInvocation(invocation, reading)
   if (!sameJson(use.payload, file.payload)) refuse('asset_mismatch', 'the invocation is for another file')
   if (use.permission.principal !== file.subject) refuse('principal_mismatch', 'the credential is about somebody else')
   if (file.signedAt === undefined) return refuse('time_stamp_missing', 'there is no trusted time of signing')
